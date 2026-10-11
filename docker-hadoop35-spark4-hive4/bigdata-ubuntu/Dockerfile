@@ -52,6 +52,10 @@ ADD mysql-connector-j-8.0.31.jar /usr/bigdata/spark-4.2.0-bin-hadoop3/jars/mysql
 RUN rm -f /usr/bigdata/apache-hive-4.2.1-bin/lib/guava-*.jar && \
     cp /usr/bigdata/hadoop-3.5.0/share/hadoop/common/lib/guava-*.jar /usr/bigdata/apache-hive-4.2.1-bin/lib/
 
+# Spark 4 的 Hive 客户端（spark.sql.hive.metastore.jars=path）会隔离加载 Hive lib/* 下所有 jar，
+# Hive 发行包不含 Hadoop jar，缺少 hadoop-hdfs-* 会导致 metastore 客户端初始化失败，从 Hadoop 目录补入
+RUN cp /usr/bigdata/hadoop-3.5.0/share/hadoop/hdfs/hadoop-hdfs-*.jar /usr/bigdata/apache-hive-4.2.1-bin/lib/
+
 # 允许 root 运行 Hadoop 守护进程（与旧工程修改 bin/hdfs、bin/yarn 的做法等价）
 RUN sed -i 's/^HADOOP_SHELL_EXECNAME="hdfs"/HADOOP_SHELL_EXECNAME="root"/' /usr/bigdata/hadoop-3.5.0/bin/hdfs && \
     sed -i 's/^HADOOP_SHELL_EXECNAME="yarn"/HADOOP_SHELL_EXECNAME="root"/' /usr/bigdata/hadoop-3.5.0/bin/yarn
@@ -70,7 +74,8 @@ RUN mkdir -p /usr/bigdata/apache-hive-4.2.1-bin/logs /usr/bigdata/apache-hive-4.
 
 # ============ 7. 启动脚本 ============
 COPY ./start-bigdata.sh /
-RUN chmod +x /start-bigdata.sh
+COPY ./restart-bigdata.sh /
+RUN chmod +x /start-bigdata.sh /restart-bigdata.sh
 RUN chmod -R 777 /usr/bigdata
 
 # ============ 8. SSH（root/root，供集群节点免密互通） ============

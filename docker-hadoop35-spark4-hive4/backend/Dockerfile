@@ -38,6 +38,10 @@ ADD bigdata-ubuntu/mysql-connector-j-8.0.31.jar /usr/bigdata/spark-4.2.0-bin-had
 RUN rm -f /usr/bigdata/apache-hive-4.2.1-bin/lib/guava-*.jar && \
     cp /usr/bigdata/hadoop-3.5.0/share/hadoop/common/lib/guava-*.jar /usr/bigdata/apache-hive-4.2.1-bin/lib/
 
+# Spark 的 Hive 客户端（spark.sql.hive.metastore.jars=path）会隔离加载 Hive lib/* 下所有 jar，
+# Hive 发行包不含 Hadoop jar，缺少 hadoop-hdfs-* 会导致 metastore 客户端初始化失败，从 Hadoop 目录补入
+RUN cp /usr/bigdata/hadoop-3.5.0/share/hadoop/hdfs/hadoop-hdfs-*.jar /usr/bigdata/apache-hive-4.2.1-bin/lib/
+
 ## 设置环境变量
 ENV JAVA_HOME=/usr/bigdata/jdk21
 ENV HADOOP_HOME=/usr/bigdata/hadoop-3.5.0
