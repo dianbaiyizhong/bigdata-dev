@@ -1,0 +1,36 @@
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+scrape_configs:
+  # Prometheus 自身
+  - job_name: prometheus
+    static_configs:
+      - targets: ["localhost:9090"]
+
+  # 容器网络收发字节（替代 cAdvisor，macOS 也能用）
+  # 5s 采集，这样面板上的「实时带宽」足够灵敏
+  - job_name: docker-stats
+    scrape_interval: 5s
+    static_configs:
+      - targets: ["exporter:9101"]
+
+  # Linux 宿主机上才有效（Docker Desktop 的 macOS/Windows 采集不到，target 会一直 down）
+  # 需要时取消注释并执行 docker compose --profile linux up -d
+  # - job_name: cadvisor
+  #   static_configs:
+  #     - targets: ["cadvisor:8080"]
+
+  # MinIO 的 S3 流量 / 请求指标
+  # MinIO 已在本 compose 里，直接用服务名/容器名访问
+  - job_name: minio
+    scrape_interval: 5s
+    metrics_path: /minio/v2/metrics/cluster
+    static_configs:
+      - targets: ["minio-server:9000"]
+
+  # MinIO 节点级指标（磁盘、容量）
+  - job_name: minio-node
+    metrics_path: /minio/v2/metrics/node
+    static_configs:
+      - targets: ["minio-server:9000"]

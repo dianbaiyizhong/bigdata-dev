@@ -51,10 +51,13 @@
               </div>
             </div>
 
-            <v-text-field
+            <v-combobox
               v-model="form.mainClass"
+              :items="mainClassHistory"
               label="主类"
               placeholder="com.example.MainClass"
+              hint="可手动输入，或从历史记录中选择"
+              persistent-hint
               :rules="[v => !!v || '请输入主类名']"
               variant="outlined"
               density="comfortable"
@@ -332,6 +335,73 @@ export default {
 
     const jsonExtensions = [json(), oneDark]
 
+    // ===== 主类历史记录（cookie 持久化）=====
+    const MAIN_CLASS_HISTORY_KEY = 'bd_jobsubmit_mainclass_history'
+    const MAX_HISTORY = 20
+
+    const mainClassHistory = ref([])
+
+    const setCookie = (name, value, days = 365) => {
+      const expires = new Date(Date.now() + days * 864e5).toUTCString()
+      document.cookie = `${name}=${encodeURIComponent(value)}; expires=${expires}; path=/`
+    }
+
+    const getCookie = (name) => {
+      const match = document.cookie.match(new RegExp('(^|;\\s*)' + name + '=([^;]*)'))
+      return match ? decodeURIComponent(match[2]) : ''
+    }
+
+    // 去重并按时间倒序（最新在前），返回纯值数组
+    const loadHistory = (key) => {
+      try {
+        const raw = getCookie(key)
+        const arr = raw ? JSON.parse(raw) : []
+        if (!Array.isArray(arr)) return []
+        const seen = new Set()
+        return arr
+          .filter(it => it && typeof it.value === 'string' && String(it.value).trim())
+          .sort((a, b) => (b.time || 0) - (a.time || 0))
+          .filter(it => {
+            const v = String(it.value).trim()
+            if (seen.has(v)) return false
+            seen.add(v)
+            return true
+          })
+          .map(it => String(it.value))
+      } catch (e) {
+        return []
+      }
+    }
+
+    const saveHistory = (key, value) => {
+      const val = String(value || '').trim()
+      if (!val) return
+      let arr = []
+      try {
+        const raw = getCookie(key)
+        arr = raw ? JSON.parse(raw) : []
+      } catch (e) {
+        arr = []
+      }
+      if (!Array.isArray(arr)) arr = []
+      const time = Date.now()
+      arr = arr.filter(it => it && typeof it === 'object' && String(it.value || '').trim() !== val)
+      arr.push({ value: val, time })
+      arr.sort((a, b) => (b.time || 0) - (a.time || 0))
+      arr = arr.slice(0, MAX_HISTORY)
+      setCookie(key, JSON.stringify(arr))
+    }
+
+    const refreshHistory = () => {
+      mainClassHistory.value = loadHistory(MAIN_CLASS_HISTORY_KEY)
+    }
+
+    // 每次点击提交任务时记录主类历史
+    const recordSubmitHistory = () => {
+      saveHistory(MAIN_CLASS_HISTORY_KEY, form.mainClass)
+      refreshHistory()
+    }
+
     const form = reactive({
       jobName: '',
       jobType: 'JAR',
@@ -511,6 +581,9 @@ export default {
     const handleSubmit = async () => {
       if (!(await validateSubmission())) return
 
+      // 每次点击提交任务时，记录主类与应用参数历史
+      recordSubmitHistory()
+
       const isPySpark = form.jobType === 'PYTHON'
       submitting.value = true
       try {
@@ -553,6 +626,9 @@ export default {
       resetFormFields()
     }
 
+    // 页面加载时恢复历史记录（cookie 持久化，刷新不丢失）
+    onMounted(refreshHistory)
+
     onMounted(loadDeps)
 
     const loadPySparkZips = async () => {
@@ -572,6 +648,7 @@ export default {
     return {
       formRef, fileInput, pyScriptInput, form, submitting, depList, depLoading, pySparkZipList,
       selectedFile, dragOver, pyScriptFile, pyDragOver, jsonExtensions,
+      mainClassHistory,
       templateDialogVisible, templateSaving, templateForm,
       handleDrop, handleFileSelect, handlePyDrop, handlePyScriptSelect,
       formatSize, dependencyItemTitle, openTemplateDialog, saveTemplate, handleSubmit, resetForm, loadDeps, reload

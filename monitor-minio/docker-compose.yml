@@ -1,0 +1,116 @@
+services:
+  # ── MinIO 本体 ───────────────────────────────────────────────
+  minio:
+    # 默认用 alpine/minio（国内拉得到）。镜像版本可在 .env 里用 MINIO_IMAGE 覆盖，
+    # 比如 arm64 机器仍用 minio/minio:RELEASE.2025-04-22T22-12-26Z
+    image: ${MINIO_IMAGE:-alpine/minio:RELEASE.2025-10-15T17-29-55Z}
+    container_name: minio-server
+    restart: unless-stopped
+    # 该镜像默认以 minio 用户（UID 100）运行，若数据目录属主不是 100 会报
+    # "Unable to initialize backend: file access denied"，这里显式用 root 规避
+    user: "0:0"
+    command: server /data --console-address ":9001"
+    ports:
+      - "9000:9000"   # S3 API
+      - "9001:9001"   # Web 控制台
+    environment:
+      # 账号密码
+      MINIO_ROOT_USER: admin
+      MINIO_ROOT_PASSWORD: adminadmin
+      # 免认证暴露 Prometheus 指标，否则 /minio/v2/metrics 会返回 403
+      MINIO_PROMETHEUS_AUTH_TYPE: public
+    volumes:
+      # 数据目录：默认放在工程下的 ./s3_data，可通过 .env 里的 MINIO_DATA_DIR 覆盖
+      - ${MINIO_DATA_DIR:-./s3_data}:/data
+    networks:
+      - default
+      # 需要把 MinIO 接入已有的 hadoop 集群网络时，用 docker-compose.hadoop.yml 叠加启动，
+      # 不要把外部网络写在这里，否则换台机器就会报 "declared as external, but could not be found"
+    healthcheck:
+      # 新镜像里没有 curl（只有 wget/nc），老镜像里有 curl，所以两个都试一遍
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:9000/minio/health/live || curl -sf http://127.0.0.1:9000/minio/health/live"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+  # 容器级指标采集：通过 Docker Engine API 读取每个容器的网络收发字节，
+  # 在 macOS / Windows 的 Docker Desktop 上也能正常工作（cAdvisor 不行）
+  exporter:
+    build: ./exporter
+    image: docker-stats-exporter:local
+    container_name: docker-stats-exporter
+    restart: unless-stopped
+    ports:
+      - "9101:9101"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    environment:
+      - SCAN_INTERVAL=5
+      # 只采集名字含 minio 的容器时取消注释
+      # - NAME_FILTER=minio
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:9101/healthz')"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  # cAdvisor 只在 Linux 宿主机上可用（Docker Desktop 的 macOS/Windows 读不到 cgroup），
+  # 需要时用 --profile linux 显式启用
+  cadvisor:
+    image: gcr.io/cadvisor/cadvisor:v0.49.1
+    container_name: cadvisor
+    restart: unless-stopped
+    profiles: ["linux"]
+    privileged: true
+    ports:
+      - "8080:8080"
+    volumes:
+      - /:/rootfs:ro
+      - /var/run:/var/run:ro
+      - /sys:/sys:ro
+      - /var/lib/docker/:/var/lib/docker:ro
+      - /dev/disk/:/dev/disk:ro
+    command:
+      - "--housekeeping_interval=10s"
+      - "--docker_only=true"
+
+  prometheus:
+    image: prom/prometheus:v2.53.0
+    container_name: prometheus
+    restart: unless-stopped
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--storage.tsdb.retention.time=15d"
+    depends_on:
+      - exporter
+      - minio
+
+  grafana:
+    image: grafana/grafana:11.2.0
+    container_name: grafana
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    environment:
+      - GF_SECURITY_ADMIN_USER=admin
+      - GF_SECURITY_ADMIN_PASSWORD=admin
+      - GF_USERS_ALLOW_SIGN_UP=false
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana-data:/var/lib/grafana
+    depends_on:
+      - prometheus
+
+networks:
+  default:
+
+volumes:
+  prometheus-data:
+  grafana-data:

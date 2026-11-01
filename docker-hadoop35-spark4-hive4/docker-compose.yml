@@ -84,7 +84,7 @@ services:
 
   mysql:
     image: mysql:8.0
-    container_name: mysql
+    container_name: bigdata_mysql
     hostname: mysql
     environment:
       MYSQL_ROOT_PASSWORD: root
