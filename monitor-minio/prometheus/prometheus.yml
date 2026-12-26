@@ -22,15 +22,16 @@ scrape_configs:
   #     - targets: ["cadvisor:8080"]
 
   # MinIO 的 S3 流量 / 请求指标
-  # MinIO 已在本 compose 里，直接用服务名/容器名访问
+  # MinIO 不在本 compose 里，走固定 IP 访问（hadoop 集群网络 172.18.0.0/16 里的 minio-server）
+  # 换机器 / 换 IP 时只改下面两处 targets
   - job_name: minio
     scrape_interval: 5s
     metrics_path: /minio/v2/metrics/cluster
     static_configs:
-      - targets: ["minio-server:9000"]
+      - targets: ["172.18.0.20:9000"]
 
   # MinIO 节点级指标（磁盘、容量）
   - job_name: minio-node
     metrics_path: /minio/v2/metrics/node
     static_configs:
-      - targets: ["minio-server:9000"]
+      - targets: ["172.18.0.20:9000"]

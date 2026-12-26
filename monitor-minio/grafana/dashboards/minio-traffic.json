@@ -11,8 +11,8 @@
   "version": 1,
   "refresh": "5s",
   "time": {
-    "from": "now-15m",
-    "to": "now"
+    "from": "now/d",
+    "to": "now/d"
   },
   "panels": [
     {
@@ -352,7 +352,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum(increase(minio_s3_traffic_received_bytes{job=\"minio\"}[24h]))",
+          "expr": "sum(increase(minio_s3_traffic_received_bytes{job=\"minio\"}[$__range]))",
           "legendFormat": "今日累计上传"
         }
       ]
@@ -408,7 +408,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum(increase(minio_s3_traffic_sent_bytes{job=\"minio\"}[24h]))",
+          "expr": "sum(increase(minio_s3_traffic_sent_bytes{job=\"minio\"}[$__range]))",
           "legendFormat": "今日累计下载"
         }
       ]

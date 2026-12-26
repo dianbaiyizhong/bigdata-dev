@@ -1,39 +1,7 @@
+# 纯监控栈：不含 MinIO 本体。
+# 被监控的 MinIO 是 hadoop 集群网络里的 minio-server（固定 IP 172.18.0.20），
+# 由 docker-hadoop35-spark4-hive4/docker-compose.yml 启动。
 services:
-  # ── MinIO 本体 ───────────────────────────────────────────────
-  minio:
-    # 默认用 alpine/minio（国内拉得到）。镜像版本可在 .env 里用 MINIO_IMAGE 覆盖，
-    # 比如 arm64 机器仍用 minio/minio:RELEASE.2025-04-22T22-12-26Z
-    image: ${MINIO_IMAGE:-alpine/minio:RELEASE.2025-10-15T17-29-55Z}
-    container_name: minio-server
-    restart: unless-stopped
-    # 该镜像默认以 minio 用户（UID 100）运行，若数据目录属主不是 100 会报
-    # "Unable to initialize backend: file access denied"，这里显式用 root 规避
-    user: "0:0"
-    command: server /data --console-address ":9001"
-    ports:
-      - "9000:9000"   # S3 API
-      - "9001:9001"   # Web 控制台
-    environment:
-      # 账号密码
-      MINIO_ROOT_USER: admin
-      MINIO_ROOT_PASSWORD: adminadmin
-      # 免认证暴露 Prometheus 指标，否则 /minio/v2/metrics 会返回 403
-      MINIO_PROMETHEUS_AUTH_TYPE: public
-    volumes:
-      # 数据目录：默认放在工程下的 ./s3_data，可通过 .env 里的 MINIO_DATA_DIR 覆盖
-      - ${MINIO_DATA_DIR:-./s3_data}:/data
-    networks:
-      - default
-      # 需要把 MinIO 接入已有的 hadoop 集群网络时，用 docker-compose.hadoop.yml 叠加启动，
-      # 不要把外部网络写在这里，否则换台机器就会报 "declared as external, but could not be found"
-    healthcheck:
-      # 新镜像里没有 curl（只有 wget/nc），老镜像里有 curl，所以两个都试一遍
-      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:9000/minio/health/live || curl -sf http://127.0.0.1:9000/minio/health/live"]
-      interval: 30s
-      timeout: 5s
-      retries: 3
-      start_period: 20s
-
   # 容器级指标采集：通过 Docker Engine API 读取每个容器的网络收发字节，
   # 在 macOS / Windows 的 Docker Desktop 上也能正常工作（cAdvisor 不行）
   exporter:
@@ -87,9 +55,14 @@ services:
     command:
       - "--config.file=/etc/prometheus/prometheus.yml"
       - "--storage.tsdb.retention.time=15d"
+      # 开启 TSDB 管理 API（用于清空指标历史，比如想给「今日累计」重新计数时）
+      # 清理示例：
+      #   curl -X POST 'http://localhost:9090/api/v1/admin/tsdb/delete_series?match[]=minio_s3_traffic_sent_bytes%7Bjob=%22minio%22%7D&start=<unix秒>&end=<unix秒>'
+      - "--web.enable-admin-api"
+    # MinIO 不在本 compose 里，只能保证 exporter 先起；
+    # MinIO 容器没起来时 minio 两个 target 会短暂 down，起来后自动恢复
     depends_on:
       - exporter
-      - minio
 
   grafana:
     image: grafana/grafana:11.2.0

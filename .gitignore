@@ -25,3 +25,4 @@ bigdata-model/pyspark-demo/metastore_db/
 *.zip
 *.jar
 .workbuddy
+docker-hadoop35-spark4-hive4/minio-data/*

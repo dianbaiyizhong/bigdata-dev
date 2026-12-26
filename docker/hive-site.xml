@@ -116,7 +116,7 @@
 
     <property>
     <name>fs.s3a.endpoint</name>
-    <value>http://192.168.10.83:9000</value>
+    <value>http://172.18.0.20:9000</value>
   </property>
   <property>
     <name>fs.s3a.impl</name>

@@ -1,0 +1,57 @@
+# MinIO 本体（可选叠加文件，与 hadoop 集群同一张网络，固定 IP 172.18.0.20）
+#
+# 用途：需要在这台机器上以容器方式跑 MinIO，并让 172.18.0.11/12/13 这些
+#       集群容器用 http://172.18.0.20:9000 访问它时使用。
+# 用法（在 docker-hadoop35-spark4-hive4 目录下）：
+#   docker compose -f docker-compose.minio.yml up -d
+#
+# 注意：如果 MinIO 已经装在宿主机上（例如 Linux 上直接跑 192.168.10.83:9000），
+#       不要再叠加这个文件，否则 9000 端口会冲突。
+services:
+  minio:
+    # minio/minio 是多架构镜像，Mac(arm64) 与 Linux(amd64) 都能用
+    # 想换版本：MINIO_IMAGE=alpine/minio:RELEASE.2025-10-15T17-29-55Z docker compose -f docker-compose.minio.yml up -d
+    image: ${MINIO_IMAGE:-minio/minio:RELEASE.2025-04-22T22-12-26Z}
+    container_name: minio-server
+    hostname: minio
+    restart: unless-stopped
+    # 镜像默认以 UID 100 运行，数据目录属主不是 100 会报 file access denied，这里用 root 规避
+    user: "0:0"
+    command: server /data --console-address ":9001"
+    ports:
+      - "9000:9000"   # S3 API
+      - "9001:9001"   # Web 控制台
+    environment:
+      MINIO_ROOT_USER: admin
+      MINIO_ROOT_PASSWORD: adminadmin
+      # 免认证暴露 /minio/v2/metrics，否则 Prometheus 抓取会 403
+      MINIO_PROMETHEUS_AUTH_TYPE: public
+    volumes:
+      # 数据目录：默认用本工程下的 minio-data（从 Downloads/s3_data 备份复制而来），
+      # 可用 MINIO_DATA_DIR 覆盖，例如：
+      #   MINIO_DATA_DIR=/data/minio-data docker compose -f docker-compose.minio.yml up -d
+      - ${MINIO_DATA_DIR:-./minio-data}:/data
+    networks:
+      mynetwork:
+        ipv4_address: 172.18.0.20
+    extra_hosts:
+      - "linux001:172.18.0.11"
+      - "linux002:172.18.0.12"
+      - "linux003:172.18.0.13"
+      - "mysql:172.18.0.14"
+      - "backend:172.18.0.80"
+      - "minio:172.18.0.20"
+    healthcheck:
+      # 新镜像没有 curl（只有 wget/nc），两个都试一遍
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:9000/minio/health/live || curl -sf http://127.0.0.1:9000/minio/health/live"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+# 复用 docker-compose.yml 里已创建的网络（172.18.0.0/16，网关 172.18.0.1）
+# 网络不存在时会由 docker-compose.yml 先创建；单独跑本文件则需要先 up 一次主 compose
+networks:
+  mynetwork:
+    external: true
+    name: docker-hadoop35-spark4-hive4_mynetwork

@@ -3,6 +3,7 @@ package com.zhenmei.plugin.service.impl;
 import cn.hutool.core.io.FileUtil;
 import cn.hutool.core.util.StrUtil;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.zhenmei.plugin.config.SparkConfig;
 import com.zhenmei.plugin.dto.JobSubmitRequest;
@@ -18,6 +19,8 @@ import com.zhenmei.plugin.service.SparkJobService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.spark.launcher.SparkLauncher;
+import org.springframework.boot.context.event.ApplicationReadyEvent;
+import org.springframework.context.event.EventListener;
 import org.springframework.stereotype.Service;
 
 import java.io.*;
@@ -28,7 +31,9 @@ import java.nio.file.StandardCopyOption;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -48,6 +53,9 @@ public class SparkJobServiceImpl implements SparkJobService {
     private final JobTemplateService jobTemplateService;
 
     private static final Set<String> RETRYABLE_STATUSES = Set.of("FAILED", "KILLED", "FINISHED");
+
+    /** jobId -> 本地 spark-submit 进程，用于 terminate 时强制结束（client 模式下不会有 appId） */
+    private static final Map<Long, Process> RUNNING_PROCESSES = new ConcurrentHashMap<>();
 
     @Override
     public SparkJob submitJob(JobSubmitRequest request, String jarPath, String scriptPath) {
@@ -290,6 +298,7 @@ public class SparkJobServiceImpl implements SparkJobService {
 
             Process spark = launcher.launch();
             Long jobId = job.getId();
+            RUNNING_PROCESSES.put(jobId, spark);
 
             Pattern appIdPattern = Pattern.compile("application_\\d+_\\d+");
             AtomicBoolean appIdSet = new AtomicBoolean(false);
@@ -365,9 +374,8 @@ public class SparkJobServiceImpl implements SparkJobService {
                         if ("KILLED".equals(j.getStatus())) {
                             log.info("[JOB-{}] 任务已被终止，跳过状态更新", jobId);
                         } else if (exitCode == 0) {
-                            j.setStatus("FINISHED");
+                            updateStatusUnlessKilled(jobId, "FINISHED", null);
                         } else {
-                            j.setStatus("FAILED");
                             String errMsg = stderrBuilder.toString();
                             if (errMsg.isEmpty()) {
                                 errMsg = "进程退出码: " + exitCode;
@@ -376,24 +384,24 @@ public class SparkJobServiceImpl implements SparkJobService {
                             if (errMsg.length() > 5000) {
                                 errMsg = "...(前略)\n" + errMsg.substring(errMsg.length() - 5000);
                             }
-                            j.setErrorMsg(errMsg);
+                            updateStatusUnlessKilled(jobId, "FAILED", errMsg);
                             log.error("[JOB-{}] 失败, 退出码: {}, stderr:\n{}", jobId, exitCode, errMsg);
                         }
-                        sparkJobMapper.updateById(j);
                     }
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
-                    SparkJob j = sparkJobMapper.selectById(jobId);
-                    if (j != null && !"KILLED".equals(j.getStatus())) {
-                        j.setStatus("FAILED");
-                        j.setErrorMsg("任务被中断: " + e.getMessage());
-                        sparkJobMapper.updateById(j);
-                    }
+                    updateStatusUnlessKilled(jobId, "FAILED", "任务被中断: " + e.getMessage());
+                } finally {
+                    RUNNING_PROCESSES.remove(jobId);
                 }
             }, "job-waiter-" + jobId).start();
 
             job.setStatus("RUNNING");
-            sparkJobMapper.updateById(job);
+            // 只在未被手动终止的前提下置为 RUNNING，避免覆盖掉并发的 kill 结果
+            sparkJobMapper.update(null, new LambdaUpdateWrapper<SparkJob>()
+                    .eq(SparkJob::getId, jobId)
+                    .ne(SparkJob::getStatus, "KILLED")
+                    .set(SparkJob::getStatus, "RUNNING"));
 
         } catch (IOException e) {
             log.error("提交Spark任务失败", e);
@@ -485,46 +493,109 @@ public class SparkJobServiceImpl implements SparkJobService {
         return sparkJobMapper.selectPage(p, w);
     }
 
+    /**
+     * 终止任务。
+     *
+     * <p>核心原则：<b>先把数据库状态改成 KILLED，再尽力去清理真实进程</b>。
+     * 之前一旦 appId 没捕获到（client 模式下很常见）就直接返回错误，
+     * 任务会永远卡在 RUNNING/SUBMITTING 状态，前端再也无法结束它。
+     * 现在无论有没有 appId、无论当前是什么状态，都能终止。</p>
+     */
     @Override
     public String killJob(Long id) {
         SparkJob job = sparkJobMapper.selectById(id);
         if (job == null) {
+            log.warn("[JOB-{}] 终止任务: 记录不存在", id);
             return "任务不存在: " + id;
         }
-        if (!"RUNNING".equals(job.getStatus())) {
-            return "当前状态 " + job.getStatus() + ", 无法终止";
-        }
-        if (StrUtil.isBlank(job.getAppId())) {
-            return "尚未捕获到 appId, 无法通过 yarn 终止";
-        }
-        try {
-            ProcessBuilder pb = new ProcessBuilder("yarn", "application", "-kill", job.getAppId());
-            pb.redirectErrorStream(true);
-            Process p = pb.start();
-            String output = new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
-            int exitCode = p.waitFor();
-            if (exitCode == 0) {
-                log.info("[JOB-{}] YARN application {} killed: {}", id, job.getAppId(), output.trim());
-                job.setStatus("KILLED");
-                sparkJobMapper.updateById(job);
-                return null;
-            } else {
-                log.error("[JOB-{}] yarn kill 失败, exitCode={}, output:\n{}", id, exitCode, output);
-                job.setErrorMsg("终止 YARN application 失败: " + output.trim());
-                sparkJobMapper.updateById(job);
-                return "终止 YARN application 失败: " + output.trim();
+
+        String previousStatus = job.getStatus();
+        String appId = job.getAppId();
+
+        // 1) 无条件落库：状态直接置为 KILLED
+        SparkJob update = new SparkJob();
+        update.setId(id);
+        update.setStatus("KILLED");
+        update.setErrorMsg(StrUtil.isBlank(appId)
+                ? "任务已被手动终止（未捕获到 appId，仅更新状态）"
+                : "任务已被手动终止");
+        sparkJobMapper.updateById(update);
+        log.info("[JOB-{}] 手动终止: 状态 {} -> KILLED, appId={}", id, previousStatus,
+                StrUtil.isBlank(appId) ? "(无)" : appId);
+
+        // 2) 尽力结束本地 spark-submit 进程（appId 缺失时唯一的真实停止手段）
+        Process process = RUNNING_PROCESSES.remove(id);
+        if (process != null && process.isAlive()) {
+            try {
+                process.destroyForcibly();
+                log.info("[JOB-{}] 已强制结束本地 spark-submit 进程", id);
+            } catch (Exception e) {
+                log.warn("[JOB-{}] 结束本地进程失败（状态已置为 KILLED）: {}", id, e.getMessage());
             }
-        } catch (IOException e) {
-            log.error("[JOB-{}] kill YARN 失败, yarn 命令不可用或构建失败: {}", id, e.getMessage());
-            job.setErrorMsg("终止失败: yarn 命令执行异常 - " + e.getMessage());
-            sparkJobMapper.updateById(job);
-            return "终止失败: yarn 命令执行异常 - " + e.getMessage();
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            log.error("[JOB-{}] kill YARN 被中断: {}", id, e.getMessage());
-            job.setErrorMsg("终止失败: " + e.getMessage());
-            sparkJobMapper.updateById(job);
-            return "终止失败: " + e.getMessage();
+        }
+
+        // 3) 有 appId 时顺带通知 YARN，失败只记日志，不影响终止结果
+        if (StrUtil.isNotBlank(appId)) {
+            try {
+                ProcessBuilder pb = new ProcessBuilder("yarn", "application", "-kill", appId);
+                pb.redirectErrorStream(true);
+                Process p = pb.start();
+                String output = new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+                int exitCode = p.waitFor();
+                if (exitCode == 0) {
+                    log.info("[JOB-{}] YARN application {} 已终止: {}", id, appId, output.trim());
+                } else {
+                    log.warn("[JOB-{}] yarn kill 返回 {}，状态已置为 KILLED，忽略: {}",
+                            id, exitCode, output.trim());
+                }
+            } catch (IOException e) {
+                log.warn("[JOB-{}] yarn 命令不可用，跳过 YARN 终止（状态已置为 KILLED）: {}",
+                        id, e.getMessage());
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                log.warn("[JOB-{}] yarn kill 被中断，状态已置为 KILLED", id);
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * 只在状态不是 KILLED 时更新，防止后台等待线程把已终止的任务改成 FINISHED/FAILED。
+     */
+    private void updateStatusUnlessKilled(Long jobId, String status, String errorMsg) {
+        LambdaUpdateWrapper<SparkJob> w = new LambdaUpdateWrapper<SparkJob>()
+                .eq(SparkJob::getId, jobId)
+                .ne(SparkJob::getStatus, "KILLED")
+                .set(SparkJob::getStatus, status);
+        if (errorMsg != null) {
+            w.set(SparkJob::getErrorMsg, errorMsg);
+        }
+        sparkJobMapper.update(null, w);
+    }
+
+    /**
+     * 启动时清理孤儿任务。
+     *
+     * <p>JVM 重启后，之前处于 SUBMITTING/RUNNING 且没捕获到 appId 的任务已经失去了本地进程句柄：
+     * 既没人更新它的状态，也没有 appId 能让 yarn 去 kill，会永远卡在 RUNNING。
+     * 这里在启动完成后把它们统一标记为 FAILED，避免出现“停不掉的任务”。
+     * 有 appId 的任务不动（YARN 上可能真在跑）。</p>
+     */
+    @EventListener(ApplicationReadyEvent.class)
+    public void cleanupOrphanJobs() {
+        try {
+            LambdaUpdateWrapper<SparkJob> w = new LambdaUpdateWrapper<SparkJob>()
+                    .in(SparkJob::getStatus, "SUBMITTING", "RUNNING")
+                    .and(x -> x.isNull(SparkJob::getAppId).or().eq(SparkJob::getAppId, ""))
+                    .set(SparkJob::getStatus, "FAILED")
+                    .set(SparkJob::getErrorMsg, "服务重启，任务提交进程已丢失，自动标记为失败");
+            int affected = sparkJobMapper.update(null, w);
+            if (affected > 0) {
+                log.warn("启动清理: {} 个无 appId 的孤儿任务已标记为 FAILED", affected);
+            }
+        } catch (Exception e) {
+            log.warn("启动清理孤儿任务失败（不影响启动）: {}", e.getMessage());
         }
     }
 }
